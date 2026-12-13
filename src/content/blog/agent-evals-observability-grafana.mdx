@@ -1,0 +1,194 @@
+---
+title: 'Evals и Observability агентов в проде: OpenTelemetry, Grafana O11y-1 Flash и Gavel-1 🔎⚖️'
+seoTitle: 'Observability и Evals AI-агентов в проде: OpenTelemetry, Grafana O11y-1 и Gavel-1'
+description: 'Почему обычный мониторинг слеп к тихим поломкам AI-агентов при HTTP 200 OK. Разбираем стандарт спанов OpenTelemetry GenAI (invoke_agent / execute_tool), релиз Grafana Labs (O11y-1 Flash и decision-модели Gavel-1 без генерации текста) и рабочую пирамиду онлайн-evals.'
+seoDescription: 'Мониторинг и оценка AI-агентов в продакшене: OpenTelemetry GenAI (gen_ai.*), Grafana O11y-1 Flash (27B), decision-модели Gavel-1 (5B/2B) и каскад онлайн-evals.'
+pubDate: 'Dec 13 2026'
+category: 'тулы'
+heroImage: '../../assets/agent-evals-o11y/cover.png'
+faq:
+  - q: 'Чем decision-модели вроде Grafana Gavel-1 отличаются от обычного LLM-as-a-Judge?'
+    a: 'Обычный LLM-судья генерирует текст и объяснения токен за токеном (~4.5 с на сессию). У Gavel-1 некаузальный full-attention backbone без генеративной LM-головы: модель читает всю сессию до 32 768 токенов целиком и за один проход (~1.1 с) выдаёт вероятности трёх классов — fail, partial и pass.'
+  - q: 'Зачем Grafana Labs выпустила отдельно O11y-1 Flash, если уже есть универсальные LLM?'
+    a: 'Универсальные модели регулярно ошибаются в синтаксисе PromQL/LogQL и ломаются на многошаговых расследованиях. O11y-1 Flash (27B, LoRA на Qwen3.8-27B, Apache 2.0) дообучена на 11 976 реальных ходах Grafana Assistant, поднимает результат на o11y-bench с 64.1% до 81.3% и запускается локально через Grafana MCP без отправки логов наружу.'
+  - q: 'Какие спаны нужно собирать в OpenTelemetry для AI-агентов?'
+    a: 'По спецификации OpenTelemetry GenAI (gen_ai.*) базовое дерево строится из корневого спана invoke_agent (имя агента, версия, session.id) и дочерних спанов chat (вызовы LLM и токены) и execute_tool (инструменты, длительность, ошибки). По умолчанию OTel пишет только метаданные (privacy-by-default), а тексты промптов включаются осознанно через opt-in.'
+---
+
+import Callout from '../../components/article/Callout.astro';
+import QuantCard from '../../components/article/QuantCard.astro';
+import StepList from '../../components/article/StepList.astro';
+import Mermaid from '../../components/article/Mermaid';
+import AgentTraceInspector from '../../components/article/AgentTraceInspector';
+import EvalCascadePlanner from '../../components/article/EvalCascadePlanner';
+
+Ну чё, малютки, самая коварная проблема с AI-агентами в продакшене звучит смешно ровно до первого разбора инцидента: **дашборды горят зелёным, HTTP 200 OK, ни одного исключения в Sentry, p95 в норме — а клиенты пишут в поддержку, что бот им наврал или сделал ровно половину задачи.**
+
+Когда у тебя обычный REST-сервис, поломка видна сразу: пятисотки, таймауты, рост очереди. У агента с циклом tool-calling (как тот, что мы собирали в [туториале про кодового агента](/blog/build-coding-agent/)) почти все серьёзные сбои **тихие**. Сервис поймал ошибку БД, скормил её модели строкой, модель решила, что «строк не найдено», и бодро ответила клиенту *«Списаний нет, всё отлично!»*.
+
+**10 декабря 2026 года** **Grafana Labs** выкатила под **Apache 2.0** два открытых семейства моделей ровно под два фланга этой проблемы: **Gavel-1** (быстрые *decision-модели* для оценки агентских сессий без генерации текста) и **O11y-1 Flash** (локальный 27B-агент для расследований по PromQL/LogQL/Tempo). Разбираем на их примере и на стандарте **OpenTelemetry GenAI**, как вообще выстраивать observability и evals для агентов в проде.
+
+<Callout type="fire" title="Суть за 10 секунд">
+Живой прод с агентами требует двух вещей, которых нет в классическом APM:<br/>
+1) <strong>Семантическая трассировка (OpenTelemetry <code>gen_ai.*</code>)</strong> — дерево спанов <code>invoke_agent</code> → <code>chat</code> + <code>execute_tool</code> с токенами, аргументами и статусами инструментов.<br/>
+2) <strong>Каскад онлайн-evals</strong> — детерминированные чекеры на уровне кода + быстрые <em>decision-модели</em> вроде <strong>Grafana Gavel-1 Flash</strong> (5B, Apache 2.0, вердикт <code>fail / partial / pass</code> за <strong>~1.1 с</strong> против ~4.5 с у генеративных судей) + эскалация сбоев в golden set для CI. А на стороне самого расследования инцидентов локальные модели вроде <strong>Grafana O11y-1 Flash</strong> (27B, <strong>81.3%</strong> на <code>o11y-bench</code>) позволяют разбирать логи через MCP, не вынося телеметрию из контура.
+</Callout>
+
+<QuantCard title="Gavel-1 Flash · 5B" badge="Apache 2.0 · Судья" badgeColor="#10b981">
+Некаузальная decision-модель (~4.67B) без генерации текста: 64.2 на JudgeBench (уровень Haiku 5.5), ~1.1 с на сессию до 32K токенов — более чем в 4× быстрее текстовых LLM-судей.
+</QuantCard>
+
+<QuantCard title="O11y-1 Flash · 27B" badge="Apache 2.0 · LGTM" badgeColor="#4dc9ff">
+LoRA поверх Qwen3.8-27B на 11 976 реальных ходах Grafana Assistant: 81.3% на o11y-bench v1.1 (против 64.1% у базы), вес FP8 ~30.9 ГБ, работает локально через Grafana MCP.
+</QuantCard>
+
+<QuantCard title="OTel gen_ai.*" badge="Трассировка" badgeColor="#c946ff">
+Стандарт OpenTelemetry GenAI: спаны invoke_agent, chat и execute_tool с режимом privacy-by-default — метаданные пишутся всегда, тексты промптов только через opt-in.
+</QuantCard>
+
+---
+
+## Почему Prometheus и обычный APM слепы к агентам
+
+Если ты меришь агента только временем ответа и кодами HTTP, ты видишь оболочку, но не видишь траекторию внутри. В проде у агентов есть четыре любимых способа сломаться молча:
+
+1. **Проглоченная ошибка инструмента.** Тул вернул 504 или пустой ответ, обвязка аккуратно передала текст ошибки в модель — а модель интерпретировала это как «данных нет» и уверенно соврала пользователю.
+2. **Петля ретраев и взрыв токенов.** Агент раз за разом шлёт битый SQL/LogQL, каждый раз таща обратно всю историю (привет, квадратичный рост чека из [экономики токенов](/blog/token-economics-jevons/)), и под конец сдаётся, выдавая расплывчатый совет.
+3. **Частичное выполнение (`partial`).** Пользователь просил два действия — построить график и повесить алерт. Агент выполнил первое, все вызовы тулов вернули `ok`, но второе забыл и бодро отчитался *«Готово!»*.
+4. **Тихий дрейф после обновления промпта или модели.** Ни один юнит-тест не упал, а доля успешных сессий в одном узком сценарии просела с 91% до 74% — и без онлайн-оценки ты узнаешь об этом через две недели от продуктового менеджера.
+
+Покликай по четырём прод-трейсам ниже — во всех четырёх сервис отдал пользователю `HTTP 200 OK`, но дерево OpenTelemetry и decision-голова `Gavel-1` показывают совсем разную картину:
+
+<AgentTraceInspector client:visible />
+
+---
+
+## Слой 1 — Трассировка: OpenTelemetry GenAI (`gen_ai.*`)
+
+Первый шаг, без которого любые evals бессмысленны, — перестать писать логи агента в разнобой и собирать нормальные распределённые трейсы. К 2026 году общим стандартом стали **OpenTelemetry GenAI Semantic Conventions** (`open-telemetry/semantic-conventions-genai`): один и тот же OTLP-поток без переписывания кода принимают **Grafana Tempo**, **Langfuse**, **Arize Phoenix**, **Honeycomb** и **MLflow**.
+
+Минимальное дерево спанов для агентского цикла выглядит так:
+
+- **`invoke_agent`** — корневой спан запуска агента (атрибуты: `gen_ai.operation.name="invoke_agent"`, `gen_ai.agent.name`, `gen_ai.agent.version`, `gen_ai.conversation.id` / `session.id`, флаг `gen_ai.agent.invocation.root`);
+- **`chat`** — каждый шаг обращения к LLM (модель `gen_ai.request.model`, входные/выходные токены, задержка);
+- **`execute_tool`** — каждый вызов локальной функции, внешнего API или MCP-сервера (`gen_ai.tool.name`, длительность, статус успеха/ошибки);
+- **`plan`** *(в развитии)* — отдельный спан для фаз декомпозиции и планирования.
+
+Отдельный плюс стандарта OTel — **privacy-by-default**. По умолчанию спаны хранят только метаданные (длительности, токены, названия моделей и инструментов, флаги ошибок). Запись полных текстов сообщений и аргументов тулов (`gen_ai.prompt.messages` и события спанов) включается осознанно через opt-in — и перед сохранением их стоит прогонять через маскировщик секретов и PII (как мы разбирали в [Guardrails LLM Filter](/blog/guardrails-llm-filter/)).
+
+Вот как обернуть свой агентский цикл в OTel-спаны за 25 строк Python (поверх любого харнеса без привязки к фреймворку):
+
+```python
+from opentelemetry import trace
+
+tracer = trace.get_tracer("prod.agent")
+
+def run_agent(session_id: str, user_prompt: str):
+    with tracer.start_as_current_span("invoke_agent") as root:
+        root.set_attribute("gen_ai.operation.name", "invoke_agent")
+        root.set_attribute("gen_ai.agent.name", "billing-support")
+        root.set_attribute("gen_ai.agent.version", "2.4.1")
+        root.set_attribute("gen_ai.conversation.id", session_id)
+        root.set_attribute("gen_ai.agent.invocation.root", True)
+
+        messages = [{"role": "user", "content": user_prompt}]
+        for step in range(8):
+            with tracer.start_as_current_span("chat") as llm_span:
+                llm_span.set_attribute("gen_ai.operation.name", "chat")
+                llm_span.set_attribute("gen_ai.request.model", "qwen4-35b-a3b")
+                reply = call_llm(messages)  # твоя обёртка над OpenAI SDK
+                llm_span.set_attribute("gen_ai.usage.input_tokens", reply.in_tok)
+                llm_span.set_attribute("gen_ai.usage.output_tokens", reply.out_tok)
+
+            if not reply.tool_calls:
+                return reply.text
+
+            for tc in reply.tool_calls:
+                with tracer.start_as_current_span("execute_tool") as tool_span:
+                    tool_span.set_attribute("gen_ai.operation.name", "execute_tool")
+                    tool_span.set_attribute("gen_ai.tool.name", tc.name)
+                    result = run_tool_safely(tc.name, tc.args)
+                    messages.append({"role": "tool", "name": tc.name, "content": result})
+```
+
+Как только такие трейсы потекли в Tempo или любой OTLP-бэкенд, ты сразу получаешь базовые инженерные метрики: число шагов на сессию, процент ошибок по конкретным тулам, распределение токенов по версиям промпта и детектор зацикливаний. Но на главный вопрос — **«агент вообще решил задачу пользователя?»** — одни только спаны не отвечают. Для этого нужен слой оценки.
+
+---
+
+## Слой 2 — Decision Models вместо медленных LLM-судей: разбор Grafana Gavel-1
+
+До 2026 года стандартный совет звучал так: «поставь поверх логов LLM-as-a-Judge — пусть сильная модель читает каждую сессию и ставит балл от 1 до 5». В проде на десятках тысяч сессий в день этот подход быстро бьёт по трём местам (плюс тянет за собой все перекосы автосудей из [разбора LLM-бенчмарков](/blog/llm-benchmarks-gaming/)):
+- **медленно:** генеративный судья строчит объяснение токен за токеном — в замерах Grafana в среднем **~4.5 секунды** на одну сессию;
+- **дорого:** на 100% трафика стоимость судейства начинает спорить со стоимостью самого агента;
+- **приватность:** отправлять сырые прод-трейсы с данными клиентов в облачный API готовы далеко не все.
+
+В декабре 2026 года **Grafana Labs** показала более трезвую архитектуру — семейство **Gavel-1**, построенное как **decision models** (модели-классификаторы решений):
+
+- Вместо авторегрессионной генерации прозы у `Gavel-1` **некаузальный full-attention backbone** (видит всю сессию целиком в обе стороны — промпт, ходы, tool calls, ответы инструментов и финал, до **32 768 токенов**) и специализированная **readout-голова** без LM-головы генерации текста.
+- На выходе — никакой «воды», только распределение вероятностей по трём классам: **`fail`**, **`partial`** и **`pass`**.
+- За счёт отказа от генерации токенов вердикт занимает **~1.1 секунды** — более чем в **4× быстрее** текстового LLM-судьи и примерно в **четверть стоимости** на сессию в hosted-режиме (а локально под Apache 2.0 — без оплаты API-токенов вообще).
+
+У всех трёх моделей линейки — разная планка точности, и сама Grafana честно предупреждает про ограничения версии Nano:
+
+| Модель | Размер и база | Доступность | JudgeBench (Grafana) | Где уместна в проде |
+|---|---|---|---|---|
+| **Gavel-1** | 27B (на базе Perplexity Decider 1.3) | Private Preview в Grafana Cloud | **88.2** *(vs 66.0 у Haiku 5.5)* | Основной облачный судья с высокой точностью |
+| **Gavel-1 Flash** | ~4.67B / 5B (на базе `pplx-decider-flash-v1.3` / Qwen3.5-4B) | **Apache 2.0** (Hugging Face) | **64.2** *(база до FT: 32.0)* | Рабочая лошадка для self-host на 100% трафика (~1.1 с) |
+| **Gavel-1 Nano** | ~2.21B / 2B (на базе `d3-nano` от vLLM Semantic Router) | **Apache 2.0** (Hugging Face) | **37.7** *(база до FT: 17.9)* | Только грубый быстрый triage: пропускает **~45% сбоев** как `pass` |
+
+Вот эта строчка про `Gavel-1 Nano` — отличный пример того, почему нельзя просто брать самую маленькую модель с Hugging Face по красивому названию. Пропускать почти половину сломанных сессий как «успешные» — верный способ ослепнуть на собственном дашборде. А вот **Gavel-1 Flash (5B)** уже выходит на уровень облачного судьи класса Haiku 5.5 при локальном запуске на одной карте.
+
+Покрути планировщик каскада ниже — сравни задержку, относительную цену и число пропущенных сбоев для твоего объёма сессий:
+
+<EvalCascadePlanner client:visible />
+
+---
+
+## Обратная сторона: локальный агент для самой телеметрии (`Grafana O11y-1 Flash`)
+
+Вторая модель из декабрьского релиза Grafana решает зеркальную задачу: когда алерт всё-таки сработал, кто будет разгребать десятки метрик в Prometheus/Mimir, логов в Loki и трейсов в Tempo?
+
+Обычные универсальные модели на LGTM-стеке часто спотыкаются: путают функции PromQL и LogQL, теряют лейблы или застревают после первой синтаксической ошибки источника данных. Поэтому Grafana взяла **Qwen3.8-27B** (vision-language модель) и сделала LoRA fine-tuning на **11 976 реальных ходах** из рабочих сессий Grafana Assistant — включая именно **восстановление после ошибок tool-calling** и перебор источников данных.
+
+Что получилось у **Grafana O11y-1 Flash** (Apache 2.0, веса BF16 и FP8 ~30.9 ГБ):
+- На публичном бенчмарке **`o11y-bench` v1.1** (64 задачи по PromQL, LogQL, сборке дашбордов и разбору инцидентов, где задача засчитывается при стабильном прохождении всех трёх попыток) модель взяла **52 из 64 (81.3%)**, тогда как базовая Qwen3.8-27B набирала **41 из 64 (64.1%)** — прирост +17.2 п.п. без потери общих навыков (~79 на IFBench, ~30.2 на *Humanity’s Last Exam*).
+- Архитектурно модель задумана для **полностью локальной работы** через open-source **Grafana MCP server** (как устроен сам протокол, мы разбирали в [MCP изнутри](/blog/mcp-protocol-deep-dive/)). Для корпоративного прода это критично: продовые логи и трейсы часто забиты внутренними адресами, идентификаторами и кусками пейлоадов, которые служба безопасности просто не разрешит гнать в сторонний API.
+
+---
+
+## Рабочая пирамида Evals для продакшена: как собрать всё в один цикл
+
+Главная ошибка команд, начинающих внедрять evals, — пытаться сразу накрыть всё дорогими нейросетевыми судьями или, наоборот, ограничиться десятком синтетических тестов до релиза. В зрелом проде observability и evals работают как **замкнутый трёхступенчатый конвейер**:
+
+<Mermaid client:visible caption="Замкнутый контур Observability + Evals: дешёвые чекеры отсекают явный брак за 0 мс, decision-модель (Gavel-1 Flash) проверяет 100% сессий за ~1.1 с, а подтверждённые сбои пополняют регрессионный датасет в CI." chart={`flowchart LR
+  Prod["Прод-трафик агента"] --> OTel["OpenTelemetry gen_ai.*<br/>(invoke_agent / chat / execute_tool)"]
+  OTel --> L1{"Уровень 1 · Код (0 мс)<br/>Схемы, лимит шагов, tool errors"}
+  L1 -- "Явный сбой / петля" --> Alert["Алерт + Circuit Breaker"]
+  L1 -- "HTTP 200 OK" --> L2["Уровень 2 · Gavel-1 Flash (~1.1 с)<br/>100% сессий → pass / partial / fail"]
+  L2 -- "pass (аудит 1–5%)" --> OK["Метрика Task Success Rate"]
+  L2 -- "fail / partial" --> L3["Уровень 3 · Глубокий разбор<br/>(сильный судья + инженер)"]
+  L3 --> Gold["Golden Set регрессий в CI<br/>(прогон до каждого деплоя)"]
+`} />
+
+Практический чеклист внедрения без переинжиниринга:
+
+<StepList steps={[
+	{ num: "1", text: "<strong>Сначала спаны <code>gen_ai.*</code> и жёсткие лимиты.</strong> Инструментируй цикл <code>invoke_agent</code> → <code>chat</code> + <code>execute_tool</code> в Tempo / Langfuse / Phoenix. На этом же шаге поставь детерминированные страховки: потолок итераций, детектор повторяющихся ошибок одного тула и бюджет токенов на сессию." },
+	{ num: "2", text: "<strong>Подключи decision-модель на живой поток.</strong> Подними локальный <code>Gavel-1 Flash</code> (5B, Apache 2.0) или аналог и считай долю <code>pass / partial / fail</code> по каждой версии промпта и модели. Выведи эти три кривые на главный дашборд рядом с p95 и ценой сессии." },
+	{ num: "3", text: "<strong>Откалибруй судью на своих данных.</strong> Прогони 100–200 реальных сессий с разметкой твоих инженеров и сверь совпадение с <code>Gavel-1</code>. Ни одна готовая модель из коробки не знает скрытых бизнес-правил именно вашего продукта — дообучение или узкая рубрика под свой домен окупается за неделю." },
+	{ num: "4", text: "<strong>Превращай каждый продовый <code>fail</code> в тест в CI.</strong> Главная отдача от онлайн-evals — регулярное пополнение регрессионного golden set реальными поломками. Новый промпт, инструмент или модель не едут в прод, если роняют точность на этом наборе." },
+	{ num: "5", text: "<strong>Следи за приватностью трейсов.</strong> Оставь <code>privacy-by-default</code> на внешние коллекторы, маскируй токены и PII до записи спанов и держи self-hosted модели оценки и расследования (<code>Gavel-1 Flash</code>, <code>O11y-1 Flash</code>) внутри своего периметра." },
+]} />
+
+<Callout type="tip" title="Короткий вывод">
+Для веб-сервисов метрика успеха — «отдал 200 OK за 150 мс». Для AI-агента 200 OK значит только то, что Python-процесс не упал с трейсбеком. Релиз <strong>Grafana O11y-1 Flash</strong> и <strong>Gavel-1</strong> хорошо показывает сдвиг 2026 года: вместо того чтобы жечь бюджет на медленных текстовых LLM-судей и светить логами в чужом облаке, команды переходят на стандартные спаны <strong>OpenTelemetry <code>gen_ai.*</code></strong>, быстрые локальные <strong>decision-модели</strong> на 100% трафика и постоянный перенос реальных прод-сбоев в регрессии CI.
+</Callout>
+
+---
+
+### Источники
+
+1. **Grafana Labs (10 декабря 2026)** — анонс и карточки моделей **Grafana O11y-1 Flash** (27B, LoRA на Qwen3.8-27B, 11 976 ходов Grafana Assistant, `o11y-bench` v1.1: 52/64 = 81.3% против 64.1% у базы, FP8 ~30.9 ГБ, Apache 2.0) и интеграция через Grafana MCP server.
+2. **Grafana Labs / Hugging Face (декабрь 2026)** — семейство decision-моделей **Grafana Gavel-1** (Hosted 27B — 88.2 на JudgeBench, **Gavel-1 Flash** ~4.67B Apache 2.0 — 64.2 за ~1.1 с против ~4.5 с у генеративных судей, **Gavel-1 Nano** ~2.21B Apache 2.0 — 37.7 и оговорка о ~45% пропущенных сбоев; окно 32 768 токенов, non-causal full-attention backbone).
+3. **OpenTelemetry GenAI Semantic Conventions (`open-telemetry/semantic-conventions-genai`)** — спецификация спанов `create_agent`, `invoke_agent`, `plan`, `chat`, `execute_tool`, атрибуты `gen_ai.*` и политика `privacy-by-default`.
+4. **Связанные разборы в блоге:** [Собери свой Claude Code](/blog/build-coding-agent/), [Харнес агента](/blog/agent-harness/), [MCP изнутри](/blog/mcp-protocol-deep-dive/), [Guardrails LLM Filter](/blog/guardrails-llm-filter/), [LLM-бенчмарки](/blog/llm-benchmarks-gaming/) и [Экономика токенов](/blog/token-economics-jevons/).
