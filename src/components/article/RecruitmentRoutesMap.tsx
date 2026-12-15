@@ -78,7 +78,7 @@ const BEATS: MapBeat[] = [
 	{
 		scene: 'origins',
 		item: 0,
-		text: 'В одном из изученных документов участники операции описали «многоступенчатые» маршруты переправки рекрутов в Россию.',
+		text: 'В одном из изученных документов участники операции описали «многоступенчатые» маршруты переправки рекрутов.',
 	},
 	{
 		scene: 'bus',
@@ -352,7 +352,6 @@ const COUNTRIES: Record<string, { name: string; x: number; y: number }> = Object
 			['KE', 'Кения', 38.2, 1.4],
 			['NA', 'Намибия', 17, -22],
 			['CM', 'Камерун', 12.4, 4.4],
-			['RU', 'Россия', 66, 59.4],
 			['KZ', 'Казахстан', 69, 51.2],
 		] as [string, string, number, number][]
 	).map(([code, name, lon, lat]) => {
@@ -678,7 +677,7 @@ function InsetCard({ scene }: { scene: MapScene }) {
 			<div className="ti-map-inset ti-map-inset-msg" key="border">
 				<b>Приложение OneClickVisa</b>
 				<p>
-					«<mark className="ti-mark">Не упоминайте Россию</mark>, особенно военную тематику.»
+					«<mark className="ti-mark">Не упоминайте страну назначения</mark>, особенно военную тематику.»
 				</p>
 			</div>
 		);
@@ -708,7 +707,7 @@ function InsetCard({ scene }: { scene: MapScene }) {
 			<div className="ti-map-inset" key="moscow">
 				<div className="ti-readout ti-readout-left">
 					<b>Не менее 15</b>
-					<span>рекрутов зафиксированы как прибывшие в Россию</span>
+					<span>рекрутов зафиксированы как прибывшие</span>
 				</div>
 			</div>
 		);
